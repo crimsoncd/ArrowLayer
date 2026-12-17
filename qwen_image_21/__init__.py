@@ -1,4 +1,4 @@
-from .dataset import QwenImage21Dataset, crop_and_resize
+from .dataset import QwenImage21Dataset, crop_and_resize, fit_direction_canvas
 from .direction import (
     MAX_DIRECTIONS,
     DirectionEncoder,
@@ -34,6 +34,7 @@ __all__ = [
     "direction_to_tensors",
     "augment_prompt_with_direction",
     "crop_and_resize",
+    "fit_direction_canvas",
     "patchify",
     "unpatchify",
     "inject_lora",

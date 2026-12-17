@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
-from qwen_image_21 import QwenImage21Pipeline, parse_directions
+from qwen_image_21 import QwenImage21Pipeline, fit_direction_canvas, parse_directions
 
 
 def parse_args() -> argparse.Namespace:
@@ -124,6 +124,7 @@ def draw_directions(image: Image.Image, direction) -> Image.Image:
 
 def main() -> None:
     args = parse_args()
+    args.height, args.width = QwenImage21Pipeline.align_size(args.height, args.width)
     os.makedirs(args.output_dir, exist_ok=True)
     with open(args.metadata_path, "r", encoding="utf-8") as handle:
         metadata = json.load(handle)
@@ -149,7 +150,10 @@ def main() -> None:
     summary = []
     for index in indices:
         entry = metadata[index]
-        direction = entry.get("direction") or []
+        with Image.open(entry["image"]) as gt_raw:
+            gt_image, direction = fit_direction_canvas(
+                gt_raw, entry.get("direction") or [], args.height, args.width
+            )
         if args.reverse_direction and direction:
             direction = [
                 {name: [pair[1], pair[0]] for name, pair in item.items()}
@@ -158,7 +162,10 @@ def main() -> None:
         edit_paths = entry.get("edit_image") or []
         if isinstance(edit_paths, str):
             edit_paths = [edit_paths]
-        edit_images = [Image.open(path) for path in edit_paths] or None
+        edit_images = []
+        for path in edit_paths:
+            with Image.open(path) as image:
+                edit_images.append(fit_direction_canvas(image, [], args.height, args.width)[0])
         seed = args.seed + index
         image = pipe(
             prompt=entry.get("prompt", "") or "",
@@ -175,8 +182,6 @@ def main() -> None:
         image_path = os.path.join(args.output_dir, f"sample_{index:04d}.png")
         image.save(image_path)
 
-        with Image.open(entry["image"]) as gt_raw:
-            gt_image = gt_raw.convert("RGBA").resize((args.width, args.height), Image.Resampling.BILINEAR)
         gt_path = os.path.join(args.output_dir, f"gt_{index:04d}_vis.png")
         draw_directions(gt_image, direction).save(gt_path)
         pred_vis_path = os.path.join(args.output_dir, f"sample_{index:04d}_vis.png")

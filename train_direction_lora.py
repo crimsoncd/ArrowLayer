@@ -11,6 +11,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
+from qwen_image_21.direction import DIRECTION_CACHE_VERSION
 from qwen_image_21 import (
     MAX_DIRECTIONS,
     DirectionEncoder,
@@ -144,6 +145,12 @@ def main() -> None:
     items: list[dict] = []
     for path in shard_paths:
         items.extend(torch.load(path, map_location="cpu", weights_only=False))
+    if not items or any(item.get("direction_cache_version") != DIRECTION_CACHE_VERSION for item in items):
+        raise ValueError("Empty or old cache. Rebuild with scripts/prepare_direction_cache.py in a fresh directory.")
+    name_dim = items[0]["direction_names"].shape[-1]
+    for item in items:
+        if item["direction_names"].shape != (args.max_directions, name_dim):
+            raise ValueError("Cache name dimensions or direction slots differ. Check --max-directions.")
     items.sort(key=lambda item: item["index"])
     if accelerator.is_main_process:
         num_with_direction = sum(1 for item in items if item["has_direction"])
@@ -189,7 +196,7 @@ def main() -> None:
             rank=args.lora_rank,
             alpha=args.lora_alpha,
             target_modules=args.lora_target_modules,
-            upcast_dtype=dtype,
+            upcast_dtype=torch.float32,
         )
         if args.lora_checkpoint is not None:
             load_lora_for_training(pipe.dit, args.lora_checkpoint)
@@ -201,9 +208,12 @@ def main() -> None:
     direction_encoder = DirectionEncoder(
         inner_dim=inner_dim,
         max_directions=args.max_directions,
+        name_dim=name_dim,
     )
     if args.direction_checkpoint is not None:
         encoder_state = load_state_dict(args.direction_checkpoint, device="cpu")
+        if "name_projection.1.weight" not in encoder_state:
+            raise ValueError("Legacy geometry-only encoder. Start with a fresh semantic DirectionEncoder.")
         direction_encoder.load_state_dict(encoder_state, strict=True)
     direction_encoder.to(device=accelerator.device, dtype=torch.float32)
     direction_encoder.train()
@@ -265,11 +275,12 @@ def main() -> None:
                     device=accelerator.device
                 )
 
-                tokens, spatial = direction_encoder(
+                tokens, spatial, gates = direction_encoder(
                     direction_coords,
                     direction_mask,
                     target_latents.shape[2],
                     target_latents.shape[3],
+                    sample["direction_names"].unsqueeze(0).to(device=accelerator.device),
                 )
                 tokens = tokens.to(dtype=dtype)
                 spatial = spatial.to(dtype=dtype)
@@ -283,6 +294,7 @@ def main() -> None:
                     direction_tokens=tokens,
                     direction_tokens_mask=direction_mask,
                     direction_spatial=spatial,
+                    direction_gates=gates,
                     use_gradient_checkpointing=args.use_gradient_checkpointing,
                     use_gradient_checkpointing_offload=args.use_gradient_checkpointing_offload,
                     use_flex_attention=not args.no_flex_attention,

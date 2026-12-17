@@ -93,142 +93,98 @@ For tighter GPU memory budgets, pass `--cpu-offload` and/or `--no-flex-attention
 
 ## Direction-Conditioned Layer Generation
 
-### 1. Direction Representation
+### DS-Codex training baseline
 
-Direction metadata follows the dataset format: a list of
-`{name: [[tail_x, tail_y], [head_x, head_y]]}` entries in 0–1000 canvas coordinates
-(`tail` = origin, `head` = tip; `[]` = explicitly no directional object).
-`parse_directions()` normalizes this to a list of `(name, tail, head)` tuples.
-`direction_to_tensors()` pads up to `K = MAX_DIRECTIONS = 8` entries into a
-`[1, K, 4]` coordinate tensor (normalized to `[0, 1]`, columns `tx, ty, hx, hy`) and a
-`[1, K]` boolean presence mask. Padding slots have zero coordinates and `mask = False`.
-`direction=None` means "no direction conditioning at all" (backward-compatible baseline);
-`direction=[]` is an explicit "no directed object" condition.
+**Rebuild the cache in a new directory and train a fresh DirectionEncoder.** The previous
+geometry-only encoder and cache lack name embeddings and spatial gates. For an independent
+baseline, start both LoRA and the encoder from scratch. To continue a DS-Codex run, pass
+`--lora-checkpoint` and `--direction-checkpoint` from the same step. These load weights only.
+The optimization objective is still the timestep-weighted Flow Matching velocity MSE.
 
-### 2. Three Complementary Conditioning Paths
+Each direction is named and ordered from tail to head. Coordinates run from 0 to 1000
+on the original full canvas, with y increasing downwards.
 
-The method adds three signals while keeping the pretrained DiT, VAE, and Qwen3-VL text encoder
-frozen except for LoRA adapters and the new `DirectionEncoder`:
-
-**(a) Prompt text augmentation (`augment_prompt_with_direction`)**
-For every present direction, a suffix is appended to the user prompt:
+```json
+[
+  {"Head": [[760, 550], [748, 561]]},
+  {"Left leg": [[728, 673], [716, 819]]},
+  {"Right leg": [[760, 692], [780, 819]]}
+]
 ```
-Direction information (canvas coordinates normalized to 0-1000, tail = origin, head = tip; y increases downward):
-- <name>: tail (tx, ty) -> head (hx, hy), pointing <8-way compass label>.
-```
-The compass label is computed from `atan2(hy - ty, hx - tx)` (right/down-right/down/.../up-right).
-For empty `direction=[]`, the suffix explicitly states that the layer contains no directed object
-or limb. The augmented prompt is encoded by the frozen Qwen3-VL text encoder during caching and
-uses the identical text at inference.
 
-**(b) Global direction tokens (`DirectionEncoder.token_encoder`)**
-For each of the `K = 8` slots, a 45-dimensional per-direction feature vector is built from:
-- raw normalized coordinates `(tx, ty, hx, hy)` (4 dims);
-- sinusoidal Fourier features `sin/cos(2^i * pi * coord)` for `i = 0..3` over all 4 coordinates
-  (4 coords × 4 frequencies × 2 = 32 dims);
-- derived geometry (9 dims): `dx, dy`, center `(cx, cy)`, length, unit direction `(ux, uy)`,
-  `sin(angle), cos(angle)`.
+- **Canvas.** Use full-canvas references registered to the target. Cache preparation and
+  evaluation resize the full RGBA target and references to fit the requested size with
+  transparent padding. Both endpoints use the same rounded size and integer offsets as the
+  target. In standalone edit inference, supply coordinates on the first reference canvas.
+  For text-to-image generation use the output canvas. Output dimensions round up to multiples
+  of 32. With equal aspect ratios the normalized coordinates stay unchanged.
+- **Ordering.** Sort by name, tail and head before constructing the augmented prompt, name
+  embeddings and geometry tensors. Up to eight arrows are retained, with a warning on
+  overflow. On the pipeline API, `None` disables direction conditioning and `[]` uses an
+  explicit empty prompt suffix with zero direction tokens and spatial signal.
+- **Semantic tokens.** Encode each name in isolation with frozen Qwen3-VL. Mean-pool the
+  pre-final-norm hidden states over the name tokens only. Cache preparation reuses repeated
+  names within a shard and stores padded BF16 embeddings alongside the prompt, coordinates,
+  mask and image latents. Training needs only the DiT and DirectionEncoder. The encoder projects
+  each name to 128 features, concatenates 45 geometric and Fourier features and passes them
+  through a shared MLP. The projected tokens enter the DiT after `txt_in` with masked padding.
+- **Spatial conditioning.** A shared network combines each arrow representation with nine
+  geometric features per latent cell. A normalized weighted sum over valid arrows uses
+  Gaussian endpoint and line proximity plus a 0.02 floor. The resulting unit-RMS map is
+  added only to target tokens before blocks 0, 8, 16 and 24 of the 32-block DiT. The four
+  trainable gains start at 0.25, 0.025, 0.025 and 0.025 and are saved with the encoder.
+  Prefix KV caching remains available.
+- **Precision and LoRA.** The frozen DiT defaults to BF16. Trainable LoRA and encoder
+  parameters, AdamW moments and timestep values use FP32. New LoRA files include per-layer
+  alpha. Training uses `alpha / rank`, and inference `--lora-alpha` is an additional multiplier
+  (default 1). For old files missing alpha, pass the original ratio at inference if it differs
+  from 1. When resuming an old file, set the original training alpha and rank.
 
-An MLP `45 -> 512 -> 512 (SiLU, LayerNorm) -> 4096` maps each slot to a hidden vector,
-which is L2-normalized per token, scaled to per-token RMS `token_scale` (learnable, init `4.5`
-to match post-`txt_in` prompt-token scale), and zeroed where `mask = False`.
-These `[B, K, 4096]` tokens are injected **directly after the frozen `txt_in` projection** via
-an explicit `direction_hidden_states` argument in `QwenImage21DiT.forward` — they bypass the
-text projection and are concatenated to the projected text sequence before the transformer blocks.
-The block-causal attention mask/RoPE treat them as prefix conditioning tokens: present tokens are
-visible to target image tokens, padded slots are masked out via `direction_tokens_mask`, and
-`edit_image_pad_mask` is zero-extended by `K` positions so sequence lengths stay aligned. This
-keeps KV-cached inference unchanged because direction tokens live in the cached prefix.
+### Cache, train and evaluate
 
-**(c) Spatial per-target-token direction map (`DirectionEncoder.spatial_encoder`)**
-For each target latent grid cell `(x, y)` (cell centers in `[0, 1]^2`, row-major order matching
-`patchify(latents)`) and each direction slot `k`, 9 geometric features are computed:
-relative position from tail `(rx, ry)`, normalized along-axis projection
-`s = ((p - tail) · u) / L`, perpendicular distance to the axis, Euclidean distances to tail and
-head, Gaussian endpoint proximity `exp(-d^2 / 2σ^2)` with `σ = 0.08` at tail and head, and a
-Gaussian line-segment envelope `exp(-perp^2 / 2·0.09^2) * exp(-(s - 0.5)^2 / 2·0.55^2)`.
-Features are multiplied by slot presence and concatenated with `K` presence flags, giving
-`K × 10 = 80` dims per token. A shared MLP `80 -> 512 -> 512 -> 4096` produces a per-token
-embedding; it is L2-normalized per token, scaled to RMS `spatial_scale` (learnable, init `0.25`,
-≈15% of the target hidden-state RMS `~1.6` after `img_in`), and multiplied by the sample's
-`has_direction` flag (exactly zero for `direction=[]`). This `[B, H_lat*W_lat, 4096]` tensor is
-added to the **target** latent tokens immediately after `img_in` through the new
-`token_condition` argument in `QwenImage21DiT.forward` (it does not touch edit-image prefix
-tokens). The final linear layer of the spatial MLP is initialized with small random weights
-(`std = 0.02`) rather than zeros so gradients flow to all layers from step 1.
-
-Both branches live in `DirectionEncoder` (`qwen_image_21/direction.py`, ~4.79M trainable params,
-kept in fp32 for stable small-module optimization).
-
-### 3. Joint Flow-Matching Training
-
-- **Model changes**: `QwenImage21DiT.forward` accepts `token_condition` (added to target tokens
-  after `img_in`) and `direction_hidden_states` (concatenated after `txt_in`);
-  `QwenImage21Pipeline.predict_velocity()` extends `prompt_embeds_mask`/`edit_image_pad_mask` by
-  `K` positions and routes both tensors to the DiT. `compute_training_loss()` /
-  `compute_training_loss_from_conditioning()` accept `direction`.
-- **LoRA**: rank `32`, alpha `32`, injected into all 224 auto-detected block Linear layers
-  (`q/k/v/out`, SwiGLU `proj/gate/out` across 32 blocks; 83.9M trainable params). Base DiT weights
-  are frozen.
-- **Loss**: standard conditional Flow Matching on the target RGBA latent:
-  sample timestep from the shifted 1000-step scheduler, add noise
-  `x_t = (1 - σ) x_0 + σ ε`, target velocity `v = ε - x_0`, predict velocity with the DiT and
-  minimize MSE weighted by `scheduler.training_weight(t)`. No auxiliary direction loss is used.
-- **Frozen-feature caching**: `scripts/prepare_direction_cache.py` runs the frozen VAE and
-  Qwen3-VL text encoder once under `torch.no_grad()` at 512×512, saving per-sample target/edit
-  latents `[64, 32, 32]`, augmented-prompt embeddings `[L, 4096]`, `edit_image_pad_mask`,
-  direction coordinates and mask. Training then only loads the DiT and `DirectionEncoder`.
-- **Optimization**: 4-GPU DDP (`accelerate launch --multi_gpu --num_processes 4`), per-GPU batch 1,
-  bf16 DiT, fp32 encoder, gradient checkpointing enabled, gradient clipping `1.0`, AdamW
-  `lr = 1e-4` for LoRA (`weight_decay = 1e-2`) and `lr = 1e-3` for the encoder
-  (`weight_decay = 0.0`), 3 epochs over all 2,982 training layers (2,096 with directions).
-  The released run warm-started LoRA from an initial epoch-0 checkpoint
-  (`outputs/direction_lora_r32/lora-epoch-0.safetensors`) and trained a fresh DirectionEncoder with
-  the final two-path conditioning design; checkpoints are written every 500 steps and per epoch.
-
-### 4. Inference
+Run from the repository root in the training environment. Use separate directories for
+different datasets, resolutions and shard counts. The training script reads every `.pt`
+file in its cache directory.
 
 ```bash
-/remote-home/Zhangkaile/miniconda3/envs/JoyNew/bin/python inference.py \
-  --model-dir /remote-home/Zhangkaile/models/Qwen-Image-2.1 \
-  --lora outputs/direction_lora_v2/lora-final.safetensors \
-  --direction-encoder outputs/direction_lora_v2/direction_encoder-final.safetensors \
+export PYTHONPATH=.
+MODEL_DIR=/remote-home/Zhangkaile/models/Qwen-Image-2.1
+TRAIN_META=/path/to/train/metadata_direction.json
+TEST_META=/path/to/test/metadata_direction.json
+CACHE=outputs/cache_ds_codex_512
+RUN=outputs/direction_ds_codex
+
+python scripts/prepare_direction_cache.py \
+  --model-dir "$MODEL_DIR" --metadata-path "$TRAIN_META" \
+  --output-dir "$CACHE" --height 512 --width 512
+
+CUDA_VISIBLE_DEVICES=0,1,2,3 accelerate launch --multi_gpu --num_processes 4 \
+  train_direction_lora.py --model-dir "$MODEL_DIR" \
+  --cache-dir "$CACHE" --output-dir "$RUN" \
+  --lora-rank 32 --lora-alpha 32 --learning-rate 1e-4 \
+  --encoder-learning-rate 1e-3 --encoder-weight-decay 0.0 \
+  --num-epochs 5 --save-steps 500 --seed 45
+
+python scripts/evaluate_direction.py \
+  --model-dir "$MODEL_DIR" --metadata-path "$TEST_META" \
+  --lora "$RUN/lora-final.safetensors" \
+  --direction-encoder "$RUN/direction_encoder-final.safetensors" \
+  --height 512 --width 512 --steps 25 --output-dir outputs/eval_ds_codex
+
+python inference.py --model-dir "$MODEL_DIR" \
+  --lora "$RUN/lora-final.safetensors" \
+  --direction-encoder "$RUN/direction_encoder-final.safetensors" \
   --direction '[{"freight train with containers": [[958, 232], [224, 736]]}]' \
-  --edit-image ref.png --prompt "..." --width 1024 --height 1024 --output out.png
-```
-`--direction` accepts either a JSON string or a path to a JSON file in the dataset direction
-format. In Python, pass `direction=<list>` to `QwenImage21Pipeline.__call__(...)`; the same prompt
-augmentation, token injection, spatial map (computed at the actual latent resolution), and KV cache
-are used. `direction=None` reproduces baseline behavior.
-
-### Cache, Train and Evaluate
-
-```bash
-# 1) Precompute VAE latents and text embeddings (once)
-PYTHONPATH=. /remote-home/Zhangkaile/miniconda3/envs/JoyNew/bin/python \
-  scripts/prepare_direction_cache.py \
-  --metadata-path /path/to/metadata_direction.json \
-  --output-dir outputs/cache_512 --height 512 --width 512
-
-# 2) Train direction LoRA + DirectionEncoder (multi-GPU)
-CUDA_VISIBLE_DEVICES=0,1,2,3 PYTHONPATH=. \
-/remote-home/Zhangkaile/miniconda3/envs/JoyNew/bin/accelerate launch --multi_gpu --num_processes 4 \
-  train_direction_lora.py \
-  --cache-dir outputs/cache_512 --output-dir outputs/direction_lora_v2 \
-  --lora-rank 32 --lora-alpha 32 \
-  --learning-rate 1e-4 --encoder-learning-rate 1e-3 --encoder-weight-decay 0.0 \
-  --num-epochs 3 --save-steps 500
-
-# 3) Generate test samples (add --reverse-direction to sanity-check control)
-PYTHONPATH=. /remote-home/Zhangkaile/miniconda3/envs/JoyNew/bin/python \
-  scripts/evaluate_direction.py \
-  --metadata-path /path/to/test/metadata_direction.json \
-  --lora outputs/direction_lora_v2/lora-final.safetensors \
-  --direction-encoder outputs/direction_lora_v2/direction_encoder-final.safetensors \
-  --output-dir outputs/eval_direction --limit 10
+  --edit-image ref.png --prompt "Generate the freight train layer." --output out.png
 ```
 
-### Trained Checkpoint and Validation
+For CPU regression tests with tiny randomly initialized models, run
+`OMP_NUM_THREADS=2 python -m unittest discover -s tests -v`.
+
+### Historical geometry-only checkpoint and validation
+
+The results below and in WORKLOG.md predate DS-Codex. Use the original code at
+`35bdfbe` to run those encoder checkpoints.
 
 Final checkpoints are in `outputs/direction_lora_v2/`:
 - `lora-final.safetensors` / `direction_encoder-final.safetensors` are aliases of the selected

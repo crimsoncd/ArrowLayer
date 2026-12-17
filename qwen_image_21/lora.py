@@ -1,5 +1,4 @@
 import os
-import warnings
 
 import torch
 import torch.nn as nn
@@ -34,7 +33,9 @@ def _strip_dit_prefix(name: str) -> str:
     return name
 
 
-def normalize_lora_state_dict(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+def normalize_lora_state_dict(
+    state_dict: dict[str, torch.Tensor], *, training_model: nn.Module | None = None,
+) -> dict[str, torch.Tensor]:
     """Normalize DiffSynth/PEFT/Kohya LoRA keys to `{target_module}.lora_{A,B}.weight`."""
     normalized: dict[str, torch.Tensor] = {}
     for key in state_dict:
@@ -70,12 +71,15 @@ def normalize_lora_state_dict(state_dict: dict[str, torch.Tensor]) -> dict[str, 
 
         alpha_key = key.replace(f"{b_token}.weight", "alpha").replace(f"{b_token}.default.weight", "alpha")
         if alpha_key != key and alpha_key in state_dict:
-            warnings.warn(
-                "Alpha tensor detected in LoRA file; scaling lora_A weights by alpha / rank.",
-                stacklevel=2,
-            )
-            scale = state_dict[alpha_key] / weight_down.shape[0]
-            weight_down = weight_down * scale
+            # Fusion needs the full scale. PEFT already applies its own scale on resume.
+            scale = float(state_dict[alpha_key]) / weight_down.shape[0]
+            if training_model is not None:
+                target_scale = training_model.get_submodule(target_name).scaling["default"]
+                if target_scale == 0:
+                    raise ValueError("Cannot resume LoRA with zero target scaling.")
+                scale /= target_scale
+            if scale != 1:
+                weight_down = weight_down.float() * scale
 
         normalized[f"{target_name}.lora_B.weight"] = weight_up
         normalized[f"{target_name}.lora_A.weight"] = weight_down
@@ -108,16 +112,16 @@ def fuse_lora(
         if not hasattr(module, "weight") or module.weight is None:
             continue
         target_device = module.weight.device
-        target_dtype = module.weight.dtype
-        weight_up = lora_sd[f"{name}.lora_B.weight"].to(device=target_device, dtype=target_dtype)
-        weight_down = lora_sd[f"{name}.lora_A.weight"].to(device=target_device, dtype=target_dtype)
+        weight_up = lora_sd[f"{name}.lora_B.weight"].to(device=target_device, dtype=torch.float32)
+        weight_down = lora_sd[f"{name}.lora_A.weight"].to(device=target_device, dtype=torch.float32)
         if weight_up.ndim == 4:
-            delta = alpha * torch.mm(weight_up.flatten(1), weight_down.flatten(1))
+            delta = torch.mm(weight_up.flatten(1), weight_down.flatten(1)).mul_(alpha)
             delta = delta.view_as(module.weight)
         else:
-            delta = alpha * torch.mm(weight_up, weight_down)
+            delta = torch.mm(weight_up, weight_down).mul_(alpha)
         with torch.no_grad():
-            module.weight.add_(delta)
+            module.weight.copy_(delta.add_(module.weight))
+        del delta
         updated += 1
 
     if verbose:
@@ -134,7 +138,7 @@ def inject_lora(
     rank: int = 32,
     alpha: float | None = None,
     target_modules: list[str] | str | None = None,
-    upcast_dtype: torch.dtype | None = None,
+    upcast_dtype: torch.dtype | None = torch.float32,
 ) -> nn.Module:
     """Inject trainable PEFT LoRA adapters into `model` and freeze base parameters."""
     from peft import LoraConfig, inject_adapter_in_model
@@ -170,7 +174,7 @@ def load_lora_for_training(
 ) -> tuple[list[str], list[str]]:
     """Load an existing LoRA checkpoint into a PEFT-injected model to resume training."""
     raw_sd = _resolve_lora_state_dict(lora_path_or_state_dict)
-    normalized = normalize_lora_state_dict(raw_sd)
+    normalized = normalize_lora_state_dict(raw_sd, training_model=model)
     peft_sd = {
         key.replace(".lora_A.weight", ".lora_A.default.weight").replace(".lora_B.weight", ".lora_B.default.weight"): value
         for key, value in normalized.items()
@@ -194,5 +198,10 @@ def extract_trainable_state_dict(
             continue
         out_name = name[len(remove_prefix) :] if (remove_prefix and name.startswith(remove_prefix)) else name
         extracted[out_name] = tensor
+        suffix = ".lora_A.default.weight"
+        if name.endswith(suffix):
+            layer = model.get_submodule(name.removesuffix(suffix))
+            alpha = layer.lora_alpha["default"]
+            extracted[out_name.removesuffix(suffix) + ".alpha"] = torch.tensor(alpha, dtype=torch.float32)
     return extracted
 

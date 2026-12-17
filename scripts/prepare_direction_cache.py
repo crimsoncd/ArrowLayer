@@ -10,11 +10,12 @@ import torch
 from PIL import Image
 from tqdm import tqdm
 
+from qwen_image_21.direction import DIRECTION_CACHE_VERSION
 from qwen_image_21 import (
     MAX_DIRECTIONS,
     QwenImage21Pipeline,
     augment_prompt_with_direction,
-    crop_and_resize,
+    fit_direction_canvas,
     direction_to_tensors,
 )
 
@@ -36,6 +37,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    args.height, args.width = QwenImage21Pipeline.align_size(args.height, args.width)
     os.makedirs(args.output_dir, exist_ok=True)
 
     with open(args.metadata_path, "r", encoding="utf-8") as handle:
@@ -61,6 +63,7 @@ def main() -> None:
     )
 
     items: list[dict] = []
+    name_cache: dict[str, torch.Tensor] = {}
     start = time.perf_counter()
     progress = tqdm(indices, desc=f"shard {args.shard_index}/{args.num_shards}")
     for index in progress:
@@ -68,16 +71,14 @@ def main() -> None:
         direction = entry.get("direction") or []
 
         with Image.open(entry["image"]) as image:
-            target_image = crop_and_resize(
-                image.convert("RGBA"), height=args.height, width=args.width
-            )
+            target_image, direction = fit_direction_canvas(image, direction, args.height, args.width)
         raw_edit_paths = entry.get("edit_image") or []
         if isinstance(raw_edit_paths, str):
             raw_edit_paths = [raw_edit_paths]
         edit_images = []
         for path in raw_edit_paths:
             with Image.open(path) as image:
-                edit_images.append(image.convert("RGBA"))
+                edit_images.append(fit_direction_canvas(image, [], args.height, args.width)[0])
         edit_images = edit_images or None
 
         prepared_edits, edit_latents = pipe.encode_edit_images(
@@ -90,9 +91,12 @@ def main() -> None:
         target_latents = pipe.encode_image(target_image)
         coords, dir_mask = direction_to_tensors(direction, max_directions=MAX_DIRECTIONS)
 
+        names = pipe.encode_direction_names(direction, name_cache=name_cache)
         items.append(
             {
                 "index": index,
+                "direction_cache_version": DIRECTION_CACHE_VERSION,
+                "direction_names": names[0].to(torch.bfloat16).cpu(),
                 "target_latents": target_latents[0].detach().to(torch.bfloat16).cpu(),
                 "edit_latents": [
                     latent[0].detach().to(torch.bfloat16).cpu() for latent in (edit_latents or [])

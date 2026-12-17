@@ -1,5 +1,6 @@
 import json
 import math
+import warnings
 from typing import Any
 
 import torch
@@ -7,6 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 MAX_DIRECTIONS = 8
+DIRECTION_CACHE_VERSION = 2
 
 
 def parse_directions(direction: Any) -> list[tuple[str, tuple[float, float], tuple[float, float]]]:
@@ -42,7 +44,17 @@ def parse_directions(direction: Any) -> list[tuple[str, tuple[float, float], tup
                     (float(head[0]), float(head[1])),
                 )
             )
-    return parsed
+    # The prompt and causal prefix must be identical for all permutations,
+    # including ties between two arrows with the same object name.
+    return sorted(parsed)
+
+
+def direction_entries(direction: Any, limit: int = MAX_DIRECTIONS):
+    """Use the same canonical subset for text, names and geometry."""
+    entries = parse_directions(direction)
+    if len(entries) > limit:
+        warnings.warn(f"Using the first {limit} of {len(entries)} sorted directions.", stacklevel=2)
+    return entries[:limit]
 
 
 def _orientation_label(dx: float, dy: float) -> str:
@@ -56,7 +68,7 @@ def augment_prompt_with_direction(prompt: str, direction: Any) -> str:
     """Append a textual direction description to the prompt."""
     if direction is None:
         return prompt or ""
-    entries = parse_directions(direction)
+    entries = direction_entries(direction)
     if not entries:
         suffix = (
             "\n\nDirection information: none. "
@@ -81,10 +93,10 @@ def direction_to_tensors(
     device: str | torch.device = "cpu",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Convert direction metadata to `[1, K, 4]` normalized coordinates and `[1, K]` mask."""
-    entries = parse_directions(direction)
+    entries = direction_entries(direction, max_directions)
     coords = torch.zeros((1, max_directions, 4), dtype=torch.float32, device=device)
     mask = torch.zeros((1, max_directions), dtype=torch.bool, device=device)
-    for index, (_name, (tx, ty), (hx, hy)) in enumerate(entries[:max_directions]):
+    for index, (_name, (tx, ty), (hx, hy)) in enumerate(entries):
         coords[0, index] = torch.tensor(
             [tx / 1000.0, ty / 1000.0, hx / 1000.0, hy / 1000.0],
             dtype=torch.float32,
@@ -120,7 +132,6 @@ def _token_features(coords: torch.Tensor, num_frequencies: int) -> torch.Tensor:
 
 def _spatial_features(
     coords: torch.Tensor,
-    mask: torch.Tensor,
     latent_height: int,
     latent_width: int,
 ) -> torch.Tensor:
@@ -172,53 +183,49 @@ def _spatial_features(
         ],
         dim=-1,
     )
-    present = mask.to(dtype).view(batch_size, num_directions, 1, 1, 1)
-    features = features * present
-    features = features.permute(0, 2, 3, 1, 4).reshape(
-        batch_size, latent_height * latent_width, num_directions * features.shape[-1]
-    )
-    flags = mask.to(dtype).view(batch_size, 1, num_directions).expand(
-        batch_size, latent_height * latent_width, num_directions
-    )
-    return torch.cat([features, flags], dim=-1)
+    # Keep an explicit arrow axis until the shared per-arrow transformation.
+    return features.flatten(2, 3).transpose(1, 2)  # [B, H*W, K, 9]
 
 
 class DirectionEncoder(nn.Module):
-    """Encodes structured direction metadata into DiT conditioning tokens and a spatial token map."""
+    """Bind each frozen name embedding to its arrow, then pool local features as a set."""
 
     def __init__(
         self,
         inner_dim: int = 4096,
         max_directions: int = MAX_DIRECTIONS,
         token_hidden_dim: int = 512,
-        spatial_hidden_dim: int = 512,
+        spatial_hidden_dim: int = 128,
         num_frequencies: int = 4,
+        name_dim: int = 4096,
     ) -> None:
         super().__init__()
         self.inner_dim = inner_dim
         self.max_directions = max_directions
         self.num_frequencies = num_frequencies
-
-        token_feature_dim = 4 + 4 * 2 * num_frequencies + 9
-        self.token_encoder = nn.Sequential(
-            nn.Linear(token_feature_dim, token_hidden_dim),
+        self.name_dim = name_dim
+        geometry_dim = 4 + 4 * 2 * num_frequencies + 9
+        self.name_projection = nn.Sequential(
+            nn.LayerNorm(name_dim, elementwise_affine=False),
+            nn.Linear(name_dim, spatial_hidden_dim),
+        )
+        self.arrow_encoder = nn.Sequential(
+            nn.Linear(geometry_dim + spatial_hidden_dim, token_hidden_dim),
             nn.SiLU(),
             nn.Linear(token_hidden_dim, token_hidden_dim),
             nn.LayerNorm(token_hidden_dim),
-            nn.Linear(token_hidden_dim, inner_dim),
         )
-        spatial_feature_dim = max_directions * 10
+        self.token_projection = nn.Linear(token_hidden_dim, inner_dim)
+        self.local_geometry = nn.Linear(9, spatial_hidden_dim)
+        self.local_context = nn.Linear(token_hidden_dim, spatial_hidden_dim, bias=False)
         self.spatial_encoder = nn.Sequential(
-            nn.Linear(spatial_feature_dim, spatial_hidden_dim),
+            nn.Linear(spatial_hidden_dim, token_hidden_dim),
             nn.SiLU(),
-            nn.Linear(spatial_hidden_dim, spatial_hidden_dim),
-            nn.SiLU(),
-            nn.Linear(spatial_hidden_dim, inner_dim),
+            nn.Linear(token_hidden_dim, inner_dim, bias=False),
         )
-        nn.init.normal_(self.spatial_encoder[-1].weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.spatial_encoder[-1].bias)
         self.token_scale = nn.Parameter(torch.tensor(4.5))
-        self.spatial_scale = nn.Parameter(torch.tensor(0.25))
+        # Per-depth RMS gains on a single shared map. Saved with the encoder.
+        self.spatial_gates = nn.Parameter(torch.tensor([0.25, 0.025, 0.025, 0.025]))
 
     def forward(
         self,
@@ -226,19 +233,24 @@ class DirectionEncoder(nn.Module):
         mask: torch.Tensor,
         latent_height: int,
         latent_width: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        coords = coords.to(device=self.token_encoder[0].weight.device, dtype=self.token_encoder[0].weight.dtype)
-        mask = mask.to(device=coords.device)
+        name_embeddings: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if name_embeddings.shape != (*mask.shape, self.name_dim) or coords.shape != (*mask.shape, 4):
+            raise ValueError("Expected aligned [B,K,D] names, [B,K,4] coordinates and [B,K] mask.")
+        coords = coords.to(self.token_scale)
+        mask = mask.to(device=coords.device, dtype=torch.bool)
+        names = self.name_projection(name_embeddings.to(coords))
+        geometry = _token_features(coords, self.num_frequencies)
+        arrows = self.arrow_encoder(torch.cat([geometry, names], dim=-1))
+        tokens = F.normalize(self.token_projection(arrows), dim=-1) * math.sqrt(self.inner_dim)
+        tokens = tokens * self.token_scale * mask.unsqueeze(-1)
 
-        token_feats = _token_features(coords, self.num_frequencies)
-        token_feats = token_feats * mask.unsqueeze(-1).to(token_feats.dtype)
-        tokens = self.token_encoder(token_feats)
-        tokens = F.normalize(tokens, dim=-1) * math.sqrt(self.inner_dim) * self.token_scale.to(tokens.dtype)
-        tokens = tokens * mask.unsqueeze(-1).to(tokens.dtype)
-
-        spatial_feats = _spatial_features(coords, mask, latent_height, latent_width)
-        spatial = self.spatial_encoder(spatial_feats)
-        spatial = F.normalize(spatial, dim=-1) * math.sqrt(self.inner_dim) * self.spatial_scale.to(spatial.dtype)
-        has_direction = mask.any(dim=1).to(spatial.dtype).view(-1, 1, 1)
-        spatial = spatial * has_direction
-        return tokens, spatial
+        features = _spatial_features(coords, latent_height, latent_width)
+        local = F.silu(self.local_geometry(features) + self.local_context(arrows)[:, None])
+        # Gaussian endpoint and segment proximity, with a small global contribution.
+        weights = (0.02 + features[..., 6:].sum(-1)) * mask[:, None]
+        weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-6)
+        pooled = (local * weights.unsqueeze(-1)).sum(dim=2)
+        spatial = F.normalize(self.spatial_encoder(pooled), dim=-1) * math.sqrt(self.inner_dim)
+        spatial = spatial * mask.any(dim=1)[:, None, None]
+        return tokens, spatial, self.spatial_gates

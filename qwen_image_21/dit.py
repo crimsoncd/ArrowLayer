@@ -585,18 +585,13 @@ class QwenImage21DiT(nn.Module):
         use_gradient_checkpointing_offload: bool = False,
         use_flex_attention: bool = True,
         token_condition: torch.Tensor | None = None,
+        spatial_gates: torch.Tensor | None = None,
         direction_hidden_states: torch.Tensor | None = None,
         controller_fn: Any | None = None,
         controller_block: int | None = None,
     ) -> torch.Tensor:
         batch_size = hidden_states.shape[0]
         hidden_states = self.img_in(hidden_states)
-        if token_condition is not None:
-            num_target_tokens = token_condition.shape[1]
-            hidden_states = hidden_states.clone()
-            hidden_states[:, -num_target_tokens:] = hidden_states[:, -num_target_tokens:] + token_condition.to(
-                device=hidden_states.device, dtype=hidden_states.dtype
-            )
         encoder_hidden_states = self.txt_in(encoder_hidden_states)
         if direction_hidden_states is not None:
             encoder_hidden_states = torch.cat(
@@ -626,7 +621,7 @@ class QwenImage21DiT(nn.Module):
         rotary_emb = self.pos_embed(img_shapes[0], image_pad_mask, device=hidden_states.device)
         image_ids, target_token_mask = self.build_token_metadata(image_pad_mask, img_shapes[0])
 
-        timestep = timestep.to(hidden_states.dtype)
+        timestep = timestep.float()
         if self.causal_condition:
             timestep = torch.cat([timestep, timestep.new_zeros(1)], dim=0)
             modulation_mask = target_token_mask
@@ -672,7 +667,22 @@ class QwenImage21DiT(nn.Module):
             attention_mask = None
             segments = _qwenimage21_prefix_segments(image_ids, prefix_len)
 
+        # Only the target suffix changes. Reference and text prefix KV stay reusable.
+        injections = {}
+        if token_condition is not None:
+            if token_condition.shape != (batch_size, target_tokens, self.inner_dim):
+                raise ValueError("Spatial condition must match the target grid and DiT width.")
+            token_condition = token_condition.to(joint_hidden_states)
+            gains = spatial_gates if spatial_gates is not None else token_condition.new_ones(1)
+            depth = len(self.transformer_blocks)
+            count = min(len(gains), depth)
+            injections = {i * depth // count: gains[i] for i in range(count)}
+
         for index_block, block in enumerate(self.transformer_blocks):
+            if index_block in injections:
+                target = joint_hidden_states[:, -target_tokens:]
+                target = target + token_condition * injections[index_block]
+                joint_hidden_states = torch.cat([joint_hidden_states[:, :-target_tokens], target], dim=1)
             block_score_mod = None
             if controller_fn is not None and (controller_block is None or index_block == controller_block):
                 hook_out = controller_fn(

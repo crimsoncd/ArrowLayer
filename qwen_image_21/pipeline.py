@@ -10,11 +10,13 @@ from PIL import Image
 from tqdm import tqdm
 from transformers import AutoProcessor
 
+from .dataset import fit_direction_canvas
 from .direction import (
     MAX_DIRECTIONS,
     DirectionEncoder,
     augment_prompt_with_direction,
     direction_to_tensors,
+    direction_entries,
 )
 from .dit import QwenImage21DiT, patchify, unpatchify
 from .lora import fuse_lora
@@ -400,6 +402,7 @@ class QwenImage21Pipeline:
         direction_tokens: torch.Tensor | None = None,
         direction_tokens_mask: torch.Tensor | None = None,
         direction_spatial: torch.Tensor | None = None,
+        direction_gates: torch.Tensor | None = None,
         controller_fn: Any | None = None,
         controller_block: int | None = None,
     ) -> torch.Tensor:
@@ -458,6 +461,7 @@ class QwenImage21Pipeline:
             use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
             use_flex_attention=use_flex_attention,
             token_condition=direction_spatial,
+            spatial_gates=direction_gates,
             direction_hidden_states=direction_hidden_states,
             controller_fn=controller_fn,
             controller_block=controller_block,
@@ -500,11 +504,17 @@ class QwenImage21Pipeline:
         verbose: bool = True,
     ) -> DirectionEncoder:
         inner_dim = getattr(self.dit, "inner_dim", None) or 4096
-        encoder = DirectionEncoder(inner_dim=inner_dim, max_directions=max_directions)
         state_dict = (
             path_or_state_dict
             if isinstance(path_or_state_dict, dict)
             else load_state_dict(path_or_state_dict, device="cpu")
+        )
+        if "name_projection.1.weight" not in state_dict:
+            raise ValueError("Legacy geometry-only encoder. Use a semantic DirectionEncoder checkpoint.")
+        encoder = DirectionEncoder(
+            inner_dim=inner_dim,
+            max_directions=max_directions,
+            name_dim=state_dict["name_projection.1.weight"].shape[1],
         )
         encoder.load_state_dict(state_dict, strict=True)
         encoder.to(device=self.device, dtype=dtype)
@@ -515,12 +525,46 @@ class QwenImage21Pipeline:
             print(f"Loaded direction encoder ({len(state_dict)} tensors) from {path_or_state_dict}.")
         return encoder
 
+    @torch.no_grad()
+    def encode_direction_names(
+        self,
+        direction: Any,
+        max_directions: int = MAX_DIRECTIONS,
+        name_cache: dict[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Mean-pool frozen Qwen3-VL states for each name alone, excluding padding."""
+        if self.text_encoder is None or self.processor is None:
+            raise RuntimeError("Direction names require the frozen text encoder and tokenizer.")
+        names = [name for name, _, _ in direction_entries(direction, max_directions)]
+        dim = self.text_encoder.config.text_config.hidden_size
+        result = torch.zeros(1, max_directions, dim, dtype=torch.float32)
+        cache = {} if name_cache is None else name_cache
+        missing = list(dict.fromkeys(name for name in names if name not in cache))
+        if missing:
+            batch = self.processor.tokenizer(
+                missing, padding=True, add_special_tokens=False, return_tensors="pt"
+            )
+            if not batch["attention_mask"].any(dim=1).all():
+                raise ValueError("Direction names must contain text.")
+            self._move_for_compute(self.text_encoder, True)
+            try:
+                device = next(self.text_encoder.parameters()).device
+                mask = batch["attention_mask"].to(device)
+                hidden = self.text_encoder(input_ids=batch["input_ids"].to(device), attention_mask=mask)
+                pooled = (hidden.float() * mask.unsqueeze(-1)).sum(1) / mask.sum(1, keepdim=True)
+                cache.update(zip(missing, pooled.cpu().unbind(0)))
+            finally:
+                self._move_for_compute(self.text_encoder, False)
+        for index, name in enumerate(names):
+            result[0, index] = cache[name]
+        return result.to(device=self.device)
+
     def encode_direction_condition(
         self,
         direction: Any | None,
         latent_height: int,
         latent_width: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
         if direction is None or self.direction_encoder is None:
             return None
         encoder = self.direction_encoder
@@ -529,10 +573,11 @@ class QwenImage21Pipeline:
             max_directions=encoder.max_directions,
             device=self.device,
         )
-        tokens, spatial = encoder(coords, mask, latent_height, latent_width)
+        names = self.encode_direction_names(direction, encoder.max_directions)
+        tokens, spatial, gates = encoder(coords, mask, latent_height, latent_width, names)
         tokens = tokens.to(device=self.device, dtype=self.torch_dtype)
         spatial = spatial.to(device=self.device, dtype=self.torch_dtype)
-        return tokens, mask.to(device=self.device), spatial
+        return tokens, mask.to(device=self.device), spatial, gates
 
     @torch.no_grad()
     def __call__(
@@ -557,6 +602,11 @@ class QwenImage21Pipeline:
         show_progress: bool = True,
     ) -> Image.Image:
         height, width = self.align_size(height, width)
+        if direction is not None and edit_image:
+            # Raw edit coordinates refer to the first full reference canvas.
+            refs = edit_image if isinstance(edit_image, list) else [edit_image]
+            first, direction = fit_direction_canvas(refs[0], direction, height, width)
+            edit_image = [first] + [fit_direction_canvas(img, [], height, width)[0] for img in refs[1:]]
         prepared_edits, edit_latents = self.encode_edit_images(
             edit_image,
             height=height,
@@ -577,8 +627,8 @@ class QwenImage21Pipeline:
             if direction is not None
             else None
         )
-        direction_tokens, direction_tokens_mask, direction_spatial = (
-            direction_cond if direction_cond is not None else (None, None, None)
+        direction_tokens, direction_tokens_mask, direction_spatial, direction_gates = (
+            direction_cond if direction_cond is not None else (None, None, None, None)
         )
 
         num_blocks = len(getattr(self.dit, "module", self.dit).transformer_blocks)
@@ -595,7 +645,7 @@ class QwenImage21Pipeline:
         try:
             iterator = tqdm(self.scheduler.timesteps) if show_progress else self.scheduler.timesteps
             for timestep in iterator:
-                t = timestep.reshape(1).to(dtype=self.torch_dtype, device=self.device)
+                t = timestep.reshape(1).to(device=self.device, dtype=torch.float32)
                 noise_pred = self.predict_velocity(
                     latents=latents,
                     timestep=t,
@@ -608,6 +658,7 @@ class QwenImage21Pipeline:
                     direction_tokens=direction_tokens,
                     direction_tokens_mask=direction_tokens_mask,
                     direction_spatial=direction_spatial,
+                    direction_gates=direction_gates,
                     controller_fn=controller_fn,
                     controller_block=controller_block,
                 )
@@ -651,7 +702,12 @@ class QwenImage21Pipeline:
             self.scheduler.set_timesteps(1000, training=True)
 
         height, width = self.align_size(target_image.size[1], target_image.size[0], verbose=False)
-        if (target_image.size[1], target_image.size[0]) != (height, width):
+        if direction is not None:
+            target_image, direction = fit_direction_canvas(target_image, direction, height, width)
+            if edit_image:
+                refs = edit_image if isinstance(edit_image, list) else [edit_image]
+                edit_image = [fit_direction_canvas(img, [], height, width)[0] for img in refs]
+        elif (target_image.size[1], target_image.size[0]) != (height, width):
             target_image = target_image.resize((width, height), resample=Image.Resampling.BILINEAR)
 
         prepared_edits, edit_latents = self.encode_edit_images(edit_image, height=height, width=width)
@@ -663,8 +719,8 @@ class QwenImage21Pipeline:
             if direction is not None
             else None
         )
-        direction_tokens, direction_tokens_mask, direction_spatial = (
-            direction_cond if direction_cond is not None else (None, None, None)
+        direction_tokens, direction_tokens_mask, direction_spatial, direction_gates = (
+            direction_cond if direction_cond is not None else (None, None, None, None)
         )
         return self.compute_training_loss_from_conditioning(
             input_latents=input_latents,
@@ -675,6 +731,7 @@ class QwenImage21Pipeline:
             direction_tokens=direction_tokens,
             direction_tokens_mask=direction_tokens_mask,
             direction_spatial=direction_spatial,
+            direction_gates=direction_gates,
             use_gradient_checkpointing=use_gradient_checkpointing,
             use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
             use_flex_attention=use_flex_attention,
@@ -695,6 +752,7 @@ class QwenImage21Pipeline:
         direction_tokens: torch.Tensor | None = None,
         direction_tokens_mask: torch.Tensor | None = None,
         direction_spatial: torch.Tensor | None = None,
+        direction_gates: torch.Tensor | None = None,
         use_gradient_checkpointing: bool = True,
         use_gradient_checkpointing_offload: bool = False,
         use_flex_attention: bool = True,
@@ -712,7 +770,7 @@ class QwenImage21Pipeline:
         min_idx = int(min_timestep_boundary * num_steps)
         max_idx = int(max_timestep_boundary * num_steps)
         timestep_id = torch.randint(min_idx, max_idx, (1,))
-        timestep = self.scheduler.timesteps[timestep_id].to(dtype=self.torch_dtype, device=self.device)
+        timestep = self.scheduler.timesteps[timestep_id].to(device=self.device, dtype=torch.float32)
 
         noise = torch.randn_like(input_latents) * noise_scale
         noisy_latents = self.scheduler.add_noise(input_latents, noise, timestep)
@@ -733,6 +791,7 @@ class QwenImage21Pipeline:
             direction_tokens=direction_tokens,
             direction_tokens_mask=direction_tokens_mask,
             direction_spatial=direction_spatial,
+            direction_gates=direction_gates,
             controller_fn=controller_fn,
             controller_block=controller_block,
         )

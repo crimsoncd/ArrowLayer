@@ -191,7 +191,7 @@ def main() -> None:
             rank=args.lora_rank,
             alpha=args.lora_alpha,
             target_modules=args.lora_target_modules,
-            upcast_dtype=dtype,
+            upcast_dtype=torch.float32,
         )
         if args.lora_checkpoint is not None:
             load_lora_for_training(pipe.dit, args.lora_checkpoint)
