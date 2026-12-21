@@ -15,6 +15,7 @@ qwen_image_raw/
 │   ├── text_encoder.py   # QwenImage21TextEncoder (Qwen3-VL pre-norm hidden-state extractor)
 │   ├── scheduler.py      # QwenImage21FlowMatchScheduler (dynamic exponential shifting)
 │   ├── lora.py           # DiffSynth/PEFT-compatible LoRA injection, fusion & extraction
+│   ├── mixed.py          # Multi-file metadata, memory-mapped caches and task sampling
 │   ├── direction.py      # Direction metadata parsing, prompt text & DirectionEncoder
 │   ├── pipeline.py       # QwenImage21Pipeline (inference + Flow-Matching SFT training loss)
 │   └── dataset.py        # QwenImage21Dataset (.json / .jsonl / .csv, RGBA + edit_image)
@@ -22,6 +23,7 @@ qwen_image_raw/
 ├── train.py              # Standalone Accelerate training CLI (LoRA & full fine-tuning)
 ├── train_direction_lora.py # Direction-conditioned LoRA + DirectionEncoder training
 ├── scripts/
+│   ├── mixed.sh          # Cache, train and evaluate mixed generation/editing datasets
 │   ├── prepare_direction_cache.py  # Cache VAE latents and text embeddings for training
 │   ├── evaluate_direction.py       # Generate test layers with direction overlays
 │   ├── compare_eval_summaries.py   # Compare evaluation metrics across runs
@@ -139,6 +141,65 @@ on the original full canvas, with y increasing downwards.
   alpha. Training uses `alpha / rank`, and inference `--lora-alpha` is an additional multiplier
   (default 1). For old files missing alpha, pass the original ratio at inference if it differs
   from 1. When resuming an old file, set the original training alpha and rank.
+
+### Mixed generation and editing
+
+Activate the existing training environment and run from the repository root. Both tasks share
+the same LoRA, semantic DirectionEncoder and Flow Matching loss. Each JSON file contains a list
+of samples. A missing, null or empty `edit_image` selects generation. A reference path or a list
+of paths selects editing, including rows with `direction: []`. Relative image paths are resolved
+from the JSON's directory. Metadata files may also contain both tasks.
+
+```bash
+export MODEL_DIR=/remote-home/Zhangkaile/models/Qwen-Image-2.1
+export CACHE=outputs/cache_mixed_512
+export RUN=outputs/direction_mixed
+
+# Supply as many training JSON files as needed in one cache invocation.
+bash scripts/mixed.sh cache /path/to/gen1.json /path/to/gen2.json /path/to/edit.json
+
+# Default training settings: 4 processes, 5 epochs, rank/alpha 32, seed 45.
+CUDA_VISIBLE_DEVICES=0,1,2,3 NPROC=4 GEN_RATIO=0.5 bash scripts/mixed.sh train
+
+# Use separate held-out data. Remove --limit-per-task for full evaluation.
+bash scripts/mixed.sh eval /path/to/gen_test.json /path/to/edit_test.json --limit-per-task 10
+bash scripts/mixed.sh counter /path/to/gen_test.json /path/to/edit_test.json --limit-per-task 10
+```
+
+**Reuse an existing DS-Codex edit cache.** Instead of recaching all data, prepare just the
+new generation samples and pass both directories to training. Use caches from the same model
+and preprocessing configuration. The older geometry-only cache is incompatible.
+
+```bash
+CACHE=outputs/cache_gen_512 bash scripts/mixed.sh cache /path/to/gen1.json /path/to/gen2.json
+GEN_RATIO=0.5 bash scripts/mixed.sh train outputs/cache_gen_512 outputs/cache_ds_codex_512
+```
+
+- **Sampling.** `GEN_RATIO` is the fraction of global samples per complete epoch drawn from
+  generation. For example, `GEN_RATIO=0.3` assigns 70% to editing. The quota is rounded to
+  the nearest sample. Samples within a task are shuffled, cycling through that task's examples
+  as needed. A larger pool can be subsampled. With `0` or `1`, only the selected task is used.
+  Calling `train_direction_lora.py` directly without `--generation-ratio` uses the natural mix.
+- **Epoch length.** The default is the combined size of the active datasets rounded up to
+  a multiple of the process count. Set `--samples-per-epoch 6000` to fix the global budget
+  for comparisons. Each process uses one sample per microbatch. Accelerate partitions one
+  shared ordering. The ratio applies over a complete epoch, not each optimizer update.
+  `--max-steps` and `--save-steps` count optimizer updates. Each `stats-epoch-N.json` reports
+  actual global sample counts and mean loss by task, including partial epochs.
+- **Caching.** Use a fresh directory per cache build. By default every 200 samples are saved
+  as a separate part. Training memory-maps the tensors. For parallel preparation, give each
+  worker the same ordered metadata list, output directory and `--num-shards N`, with a unique
+  `--shard-index` from 0 through N-1. Finish all shards before training. Use a fresh directory
+  after an interrupted cache job. Avoid loading the same data twice across old and new caches.
+- **Testing.** `eval` writes predictions and overlays to `$RUN/eval-final`. `counter` uses
+  direction-labeled samples, reverses the endpoints with the same seed and saves pairs under
+  `$RUN/counter-final`. Both write per-row `summary.json` and per-task `summary_by_task.json`.
+  Global indices follow JSON argument order. Each result includes the source file and local
+  row index. Use `CKPT=step-500` to test another matched pair of checkpoints.
+- **Overrides.** Use `NPROC=1` for a single GPU, `EPOCHS=...` for training duration and
+  `SIZE=512` for square caching and evaluation. Additional CLI options go after the paths.
+  The wrapper starts fresh by default. For a warm start, pass `--lora-checkpoint` and
+  `--direction-checkpoint` from the same DS-Codex step, and choose a new `RUN`.
 
 ### Cache, train and evaluate
 

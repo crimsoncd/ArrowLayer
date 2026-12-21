@@ -4,14 +4,19 @@
 import argparse
 import json
 import os
+import sys
+from pathlib import Path
 
 import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFont
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from qwen_image_21.mixed import limit_by_task, read_metadata
 from qwen_image_21 import QwenImage21Pipeline, fit_direction_canvas, parse_directions
 
-from evaluate_direction import alpha_axis_alignment, alpha_iou, composite_white
+from scripts.evaluate_direction import alpha_axis_alignment, alpha_iou, composite_white, write_task_metrics
 
 _FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -24,13 +29,15 @@ _COLORS = [(230, 25, 25), (25, 170, 25), (25, 25, 230), (210, 25, 200)]
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Counterfactual direction evaluation.")
     parser.add_argument("--model-dir", default="/remote-home/Zhangkaile/models/Qwen-Image-2.1")
-    parser.add_argument("--metadata-path", required=True)
+    parser.add_argument("--metadata-path", nargs="+", action="extend", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--lora", default=None)
     parser.add_argument("--lora-alpha", type=float, default=1.0)
     parser.add_argument("--direction-encoder", default=None)
     parser.add_argument("--indices", default=None, help="Comma-separated metadata indices.")
-    parser.add_argument("--limit", type=int, default=None)
+    limits = parser.add_mutually_exclusive_group()
+    limits.add_argument("--limit", type=int, default=None)
+    limits.add_argument("--limit-per-task", type=int, help="Cap generation and edit samples separately.")
     parser.add_argument("--height", type=int, default=512)
     parser.add_argument("--width", type=int, default=512)
     parser.add_argument("--steps", type=int, default=25)
@@ -103,8 +110,7 @@ def main() -> None:
     args = parse_args()
     args.height, args.width = QwenImage21Pipeline.align_size(args.height, args.width)
     os.makedirs(args.output_dir, exist_ok=True)
-    with open(args.metadata_path, "r", encoding="utf-8") as handle:
-        metadata = json.load(handle)
+    metadata = read_metadata(args.metadata_path)
 
     if args.indices is not None:
         indices = [int(part) for part in args.indices.split(",") if part.strip()]
@@ -117,6 +123,9 @@ def main() -> None:
         if args.limit is not None:
             indices = indices[: args.limit]
 
+    indices = limit_by_task(indices, metadata, args.limit_per_task)
+    if not indices:
+        raise ValueError("No evaluation samples matched the selection")
     pipe = QwenImage21Pipeline.from_pretrained(
         model_dir=args.model_dir,
         device=args.device,
@@ -134,11 +143,8 @@ def main() -> None:
             gt_image, direction = fit_direction_canvas(gt_raw, entry["direction"], args.height, args.width)
         counter_direction = reverse_direction(direction)
 
-        edit_paths = entry.get("edit_image") or []
-        if isinstance(edit_paths, str):
-            edit_paths = [edit_paths]
         edit_images = []
-        for path in edit_paths:
+        for path in entry["edit_image"]:
             with Image.open(path) as image:
                 edit_images.append(fit_direction_canvas(image, [], args.height, args.width)[0])
 
@@ -187,6 +193,7 @@ def main() -> None:
         counter_arr = np.asarray(composite_white(counter), dtype=np.float32) / 255.0
         entry_summary = {
             "index": index,
+            **{key: entry[key] for key in ("task", "source_metadata", "source_index")},
             "prompt": entry.get("prompt", ""),
             "num_directions": len(parse_directions(direction)),
             "seed": seed,
@@ -216,6 +223,10 @@ def main() -> None:
     with open(os.path.join(args.output_dir, "summary.json"), "w", encoding="utf-8") as handle:
         json.dump(summary, handle, indent=2)
 
+    write_task_metrics(args.output_dir, summary, [
+        "mse_to_gt_correct", "mse_to_gt_counter", "alpha_iou_gt_correct", "alpha_iou_gt_counter",
+        "alpha_iou_correct_counter", "axis_align_correct", "axis_align_counter",
+    ])
     if rows:
         montage = Image.new(
             "RGB",

@@ -2,18 +2,18 @@
 """Precompute VAE latents and text embeddings for direction-conditioned training."""
 
 import argparse
-import json
-import os
-import time
 import sys
+import time
+from collections import Counter
+from pathlib import Path
 
 import torch
 from PIL import Image
 from tqdm import tqdm
 
-# Add /remote-home/Zhangkaile/dev/Normal2/Arrow/DS/qwen_image_21 to path
-sys.path.append("/remote-home/Zhangkaile/dev/Normal2/Arrow/DS")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from qwen_image_21.mixed import limit_by_task, read_metadata
 from qwen_image_21.direction import DIRECTION_CACHE_VERSION
 from qwen_image_21 import (
     MAX_DIRECTIONS,
@@ -27,25 +27,43 @@ from qwen_image_21 import (
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Cache Qwen-Image-2.1 training tensors.")
     parser.add_argument("--model-dir", default="/remote-home/Zhangkaile/models/Qwen-Image-2.1")
-    parser.add_argument("--metadata-path", required=True)
+    parser.add_argument("--metadata-path", nargs="+", action="extend", required=True,
+                        help="One or more JSON files. Relative image paths use each JSON's directory.")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--height", type=int, default=512)
     parser.add_argument("--width", type=int, default=512)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--shard-index", type=int, default=0)
     parser.add_argument("--num-shards", type=int, default=1)
-    parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument("--save-every", type=int, default=200)
+    limits = parser.add_mutually_exclusive_group()
+    limits.add_argument("--limit", type=int, default=None)
+    limits.add_argument("--limit-per-task", type=int, help="Cap each task before sharding.")
+    parser.add_argument("--save-every", type=int, default=200, help="Samples per cache part (0: one file per shard).")
     return parser.parse_args()
 
 
+@torch.no_grad()
 def main() -> None:
     args = parse_args()
     args.height, args.width = QwenImage21Pipeline.align_size(args.height, args.width)
-    os.makedirs(args.output_dir, exist_ok=True)
-
-    with open(args.metadata_path, "r", encoding="utf-8") as handle:
-        metadata = json.load(handle)
+    if not 0 <= args.shard_index < args.num_shards:
+        raise ValueError("Expected 0 <= --shard-index < --num-shards")
+    if args.save_every < 0 or (args.limit is not None and args.limit < 1):
+        raise ValueError("--save-every must be nonnegative and --limit must be positive")
+    metadata = read_metadata(args.metadata_path)
+    selected = limit_by_task(list(range(len(metadata))), metadata, args.limit_per_task)
+    indices = selected[args.shard_index::args.num_shards][:args.limit]
+    if not indices:
+        raise ValueError("Empty shard. Reduce --num-shards.")
+    counts = Counter(metadata[i]["task"] for i in indices)
+    print(f"Cache shard {args.shard_index}/{args.num_shards}: {dict(counts)}", flush=True)
+    output = Path(args.output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    prefix = f"shard-{args.shard_index:02d}-of-{args.num_shards:02d}"
+    if any(not path.match(f"shard-*-of-{args.num_shards:02d}-part-*.pt") for path in output.glob("*.pt")):
+        raise ValueError(f"Incompatible files in {output}. Use a fresh cache directory.")
+    if any(output.glob(f"{prefix}*.pt")):
+        raise FileExistsError(f"{output}/{prefix} already exists. Use a fresh cache directory.")
 
     pipe = QwenImage21Pipeline.from_pretrained(
         model_dir=args.model_dir,
@@ -57,30 +75,20 @@ def main() -> None:
     )
     pipe.vae.eval().requires_grad_(False)
     pipe.text_encoder.eval().requires_grad_(False)
-    torch.set_grad_enabled(False)
-
-    indices = list(range(args.shard_index, len(metadata), args.num_shards))
-    if args.limit is not None:
-        indices = indices[: args.limit]
-    output_path = os.path.join(
-        args.output_dir, f"shard-{args.shard_index:02d}-of-{args.num_shards:02d}.pt"
-    )
-
+    marker = output / f"{prefix}.incomplete"
+    marker.touch(exist_ok=False)
     items: list[dict] = []
     name_cache: dict[str, torch.Tensor] = {}
     start = time.perf_counter()
     progress = tqdm(indices, desc=f"shard {args.shard_index}/{args.num_shards}")
-    for index in progress:
+    for position, index in enumerate(progress, start=1):
         entry = metadata[index]
         direction = entry.get("direction") or []
 
         with Image.open(entry["image"]) as image:
             target_image, direction = fit_direction_canvas(image, direction, args.height, args.width)
-        raw_edit_paths = entry.get("edit_image") or []
-        if isinstance(raw_edit_paths, str):
-            raw_edit_paths = [raw_edit_paths]
         edit_images = []
-        for path in raw_edit_paths:
+        for path in entry["edit_image"]:
             with Image.open(path) as image:
                 edit_images.append(fit_direction_canvas(image, [], args.height, args.width)[0])
         edit_images = edit_images or None
@@ -99,6 +107,9 @@ def main() -> None:
         items.append(
             {
                 "index": index,
+                "task": entry["task"],
+                "source_metadata": entry["source_metadata"],
+                "source_index": entry["source_index"],
                 "direction_cache_version": DIRECTION_CACHE_VERSION,
                 "direction_names": names[0].to(torch.bfloat16).cpu(),
                 "target_latents": target_latents[0].detach().to(torch.bfloat16).cpu(),
@@ -116,15 +127,14 @@ def main() -> None:
             }
         )
 
-        if args.save_every and len(items) % args.save_every == 0:
-            torch.save(items, output_path)
+        if len(items) == args.save_every or position == len(indices):
+            path = output / f"{prefix}-part-{position:08d}.pt"
+            torch.save(items, path)
+            items.clear()
 
-    torch.save(items, output_path)
+    marker.unlink()
     elapsed = time.perf_counter() - start
-    print(
-        f"Saved {len(items)} items -> {output_path} | {elapsed:.1f}s "
-        f"({elapsed / max(len(items), 1):.2f}s/item)"
-    )
+    print(f"Saved {len(indices)} items to {output}/{prefix} in {elapsed:.1f}s")
 
 
 if __name__ == "__main__":

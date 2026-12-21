@@ -4,25 +4,31 @@
 import argparse
 import json
 import os
-
+import sys
+from pathlib import Path
 
 import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from qwen_image_21.mixed import limit_by_task, read_metadata
 from qwen_image_21 import QwenImage21Pipeline, fit_direction_canvas, parse_directions
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Generate and inspect test layers.")
     parser.add_argument("--model-dir", default="/remote-home/Zhangkaile/models/Qwen-Image-2.1")
-    parser.add_argument("--metadata-path", required=True)
+    parser.add_argument("--metadata-path", nargs="+", action="extend", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--lora", default=None)
     parser.add_argument("--lora-alpha", type=float, default=1.0)
     parser.add_argument("--direction-encoder", default=None)
     parser.add_argument("--indices", default=None, help="Comma-separated metadata indices.")
-    parser.add_argument("--limit", type=int, default=None)
+    limits = parser.add_mutually_exclusive_group()
+    limits.add_argument("--limit", type=int, default=None)
+    limits.add_argument("--limit-per-task", type=int, help="Cap generation and edit samples separately.")
     parser.add_argument("--only-with-direction", action="store_true")
     parser.add_argument(
         "--use-direction",
@@ -122,12 +128,27 @@ def draw_directions(image: Image.Image, direction) -> Image.Image:
     return canvas
 
 
+def write_task_metrics(output_dir, summary, metrics):
+    groups = {}
+    for task in ("generation", "edit"):
+        rows = [row for row in summary if row["task"] == task]
+        if not rows:
+            continue
+        result = {"samples": len(rows)}
+        for metric in metrics:
+            values = [row[metric] for row in rows if row[metric] is not None]
+            result[metric] = sum(values) / len(values) if values else None
+        groups[task] = result
+        print(f"{task}: {result}")
+    with open(os.path.join(output_dir, "summary_by_task.json"), "w", encoding="utf-8") as handle:
+        json.dump(groups, handle, indent=2)
+
+
 def main() -> None:
     args = parse_args()
     args.height, args.width = QwenImage21Pipeline.align_size(args.height, args.width)
     os.makedirs(args.output_dir, exist_ok=True)
-    with open(args.metadata_path, "r", encoding="utf-8") as handle:
-        metadata = json.load(handle)
+    metadata = read_metadata(args.metadata_path)
 
     if args.indices is not None:
         indices = [int(part) for part in args.indices.split(",") if part.strip()]
@@ -138,6 +159,9 @@ def main() -> None:
         if args.limit is not None:
             indices = indices[: args.limit]
 
+    indices = limit_by_task(indices, metadata, args.limit_per_task)
+    if not indices:
+        raise ValueError("No evaluation samples matched the selection")
     pipe = QwenImage21Pipeline.from_pretrained(
         model_dir=args.model_dir,
         device=args.device,
@@ -159,11 +183,8 @@ def main() -> None:
                 {name: [pair[1], pair[0]] for name, pair in item.items()}
                 for item in direction
             ]
-        edit_paths = entry.get("edit_image") or []
-        if isinstance(edit_paths, str):
-            edit_paths = [edit_paths]
         edit_images = []
-        for path in edit_paths:
+        for path in entry["edit_image"]:
             with Image.open(path) as image:
                 edit_images.append(fit_direction_canvas(image, [], args.height, args.width)[0])
         seed = args.seed + index
@@ -195,6 +216,7 @@ def main() -> None:
         summary.append(
             {
                 "index": index,
+                **{key: entry[key] for key in ("task", "source_metadata", "source_index")},
                 "has_direction": bool(direction),
                 "num_directions": len(direction),
                 "mse_to_gt": mse,
@@ -213,6 +235,7 @@ def main() -> None:
 
     with open(os.path.join(args.output_dir, "summary.json"), "w", encoding="utf-8") as handle:
         json.dump(summary, handle, indent=2)
+    write_task_metrics(args.output_dir, summary, ["mse_to_gt", "alpha_iou", "alpha_axis_alignment"])
     print(f"Saved {len(summary)} samples to {args.output_dir}")
 
 

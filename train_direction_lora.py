@@ -2,16 +2,15 @@
 """Train LoRA + direction conditioning for Qwen-Image-2.1 on cached tensors."""
 
 import argparse
-import glob
 import json
 import os
 
 import accelerate
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from qwen_image_21.direction import DIRECTION_CACHE_VERSION
+from qwen_image_21.mixed import TaskSampler, load_cached_items
 from qwen_image_21 import (
     MAX_DIRECTIONS,
     DirectionEncoder,
@@ -36,7 +35,12 @@ DTYPE_MAP = {
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train directional LoRA for Qwen-Image-2.1.")
     parser.add_argument("--model-dir", default="/remote-home/Zhangkaile/models/Qwen-Image-2.1")
-    parser.add_argument("--cache-dir", required=True, help="Directory containing cached .pt shards.")
+    parser.add_argument("--cache-dir", nargs="+", action="extend", required=True,
+                        help="One or more directories with DS-Codex cache shards.")
+    parser.add_argument("--generation-ratio", type=float,
+                        help="Generation fraction per global epoch [0,1]. Default: sample by dataset size.")
+    parser.add_argument("--samples-per-epoch", type=int,
+                        help="Total draws across ranks, rounded up to a multiple of the world size.")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--dataset-repeat", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=0)
@@ -79,16 +83,9 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-class CachedDirectionDataset(Dataset):
-    def __init__(self, items: list[dict], repeat: int = 1) -> None:
-        self.items = items
-        self.repeat = repeat
-
-    def __len__(self) -> int:
-        return len(self.items) * self.repeat
-
-    def __getitem__(self, index: int) -> dict:
-        return self.items[index % len(self.items)]
+def single_sample(batch):
+    # Generation and editing have different sequence lengths and reference counts.
+    return batch[0]
 
 
 def save_checkpoint(
@@ -139,35 +136,22 @@ def main() -> None:
         with open(os.path.join(args.output_dir, "training_args.json"), "w", encoding="utf-8") as handle:
             json.dump(vars(args), handle, indent=2, default=str)
 
-    shard_paths = sorted(glob.glob(os.path.join(args.cache_dir, "*.pt")))
-    if not shard_paths:
-        raise FileNotFoundError(f"No cache shards found under {args.cache_dir}")
-    items: list[dict] = []
-    for path in shard_paths:
-        items.extend(torch.load(path, map_location="cpu", weights_only=False))
-    if not items or any(item.get("direction_cache_version") != DIRECTION_CACHE_VERSION for item in items):
-        raise ValueError("Empty or old cache. Rebuild with scripts/prepare_direction_cache.py in a fresh directory.")
+    items = load_cached_items(args.cache_dir, args.max_directions)
     name_dim = items[0]["direction_names"].shape[-1]
-    for item in items:
-        if item["direction_names"].shape != (args.max_directions, name_dim):
-            raise ValueError("Cache name dimensions or direction slots differ. Check --max-directions.")
-    items.sort(key=lambda item: item["index"])
+    sampler = TaskSampler(
+        items, args.generation_ratio, args.samples_per_epoch,
+        repeat=args.dataset_repeat, world_size=accelerator.num_processes,
+        seed=args.seed if args.seed is not None else 45,
+    )
     if accelerator.is_main_process:
-        num_with_direction = sum(1 for item in items if item["has_direction"])
         print(
-            f"Loaded {len(items)} cached samples from {len(shard_paths)} shards "
-            f"({num_with_direction} with direction). "
-            f"world_size={accelerator.num_processes} distributed={accelerator.distributed_type}",
-            flush=True,
+            f"Loaded {len(items)} samples: generation={len(sampler.groups['generation'])} "
+            f"edit={len(sampler.groups['edit'])} with_direction={sum(item['has_direction'] for item in items)}. "
+            f"Global samples per epoch={len(sampler)} generation_ratio={args.generation_ratio} "
+            f"world_size={accelerator.num_processes}", flush=True,
         )
-
-    dataset = CachedDirectionDataset(items, repeat=args.dataset_repeat)
     dataloader = DataLoader(
-        dataset,
-        batch_size=1,
-        shuffle=True,
-        collate_fn=lambda batch: batch[0],
-        num_workers=args.num_workers,
+        items, batch_size=1, sampler=sampler, collate_fn=single_sample, num_workers=args.num_workers,
     )
 
     pipe = QwenImage21Pipeline.from_pretrained(
@@ -245,9 +229,14 @@ def main() -> None:
     )
     direction_encoder = pipe.direction_encoder
 
+    if args.seed is not None:
+        # Keep the global sampler identical, but draw different timestep/noise per rank.
+        accelerate.utils.set_seed(args.seed, device_specific=True)
     global_step = 0
     stop_training = False
     for epoch in range(args.num_epochs):
+        sampler.set_epoch(epoch)
+        stats = {"generation": [0, 0.0], "edit": [0, 0.0]}
         progress = tqdm(
             dataloader,
             disable=not accelerator.is_main_process,
@@ -305,8 +294,13 @@ def main() -> None:
                 optimizer.step()
                 optimizer.zero_grad()
 
-            global_step += 1
             loss_value = loss.detach().float().item()
+            task = sample["task"]
+            stats[task][0] += 1
+            stats[task][1] += loss_value
+            if not accelerator.sync_gradients:
+                continue
+            global_step += 1
             if accelerator.is_main_process:
                 progress.set_postfix(loss=f"{loss_value:.4f}", step=global_step)
                 if args.log_steps and global_step % args.log_steps == 0:
@@ -316,7 +310,7 @@ def main() -> None:
                     )
                     print(
                         f"epoch={epoch} step={global_step} loss={loss_value:.4f} "
-                        f"has_dir={has_direction}",
+                        f"task={task} has_dir={has_direction}",
                         flush=True,
                     )
 
@@ -327,6 +321,17 @@ def main() -> None:
                 stop_training = True
                 break
 
+        totals = accelerator.reduce(
+            torch.tensor(list(stats.values()), dtype=torch.float64, device=accelerator.device),
+            reduction="sum",
+        )
+        if accelerator.is_main_process:
+            report = {"epoch": epoch, "step": global_step}
+            for task, (count, total) in zip(stats, totals.tolist()):
+                report[task] = {"samples": int(count), "mean_loss": total / count if count else None}
+            print(f"Global epoch stats: {report}", flush=True)
+            with open(os.path.join(args.output_dir, f"stats-epoch-{epoch}.json"), "w", encoding="utf-8") as handle:
+                json.dump(report, handle, indent=2)
         if not stop_training:
             save_checkpoint(accelerator, pipe, args.output_dir, f"epoch-{epoch}", args.mode)
 
