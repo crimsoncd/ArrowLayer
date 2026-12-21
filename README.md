@@ -150,7 +150,7 @@ file in its cache directory.
 export PYTHONPATH=.
 MODEL_DIR=/remote-home/Zhangkaile/models/Qwen-Image-2.1
 TRAIN_META=/path/to/train/metadata_direction.json
-TEST_META=/path/to/test/metadata_direction.json
+TEST_META=/remote-home/Zhangkaile/dev/Normal2/QwenImage2.1DatasetPrepare/datasets/1011-PreliminaryTest/metadata_direction.json
 CACHE=outputs/cache_ds_codex_512
 RUN=outputs/direction_ds_codex
 

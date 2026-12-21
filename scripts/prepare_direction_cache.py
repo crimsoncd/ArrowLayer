@@ -5,10 +5,14 @@ import argparse
 import json
 import os
 import time
+import sys
 
 import torch
 from PIL import Image
 from tqdm import tqdm
+
+# Add /remote-home/Zhangkaile/dev/Normal2/Arrow/DS/qwen_image_21 to path
+sys.path.append("/remote-home/Zhangkaile/dev/Normal2/Arrow/DS")
 
 from qwen_image_21.direction import DIRECTION_CACHE_VERSION
 from qwen_image_21 import (

@@ -4,10 +4,39 @@ import torch
 import torch.nn.functional as F
 import torch.utils.checkpoint
 
+
+def _patch_flex_attention_backward_config() -> None:
+    """Force the default flex-attention backward config to use ``num_warps=4``.
+
+    torch 2.6 returns a default backward config with ``num_warps=8`` for
+    ``head_dim=128`` on A100/H100, but the Inductor lowering skips every
+    ``num_warps=8`` config (workaround for pytorch/pytorch#141603), which leaves
+    no valid kernel choices and raises ``NoValidChoicesError``.
+    """
+    try:
+        import torch._inductor.lowering  # noqa: F401  (avoids a partial-init import cycle)
+        from torch._inductor.kernel import flex_attention as _inductor_flex_attention
+    except Exception:
+        return
+    original = getattr(_inductor_flex_attention, "_get_default_config_bwd", None)
+    if original is None or getattr(original, "_qwen21_patched", False):
+        return
+
+    def _get_default_config_bwd(query):
+        block_q, block_kv, num_warps, num_stages = original(query)
+        if num_warps == 8:
+            num_warps = 4
+        return block_q, block_kv, num_warps, num_stages
+
+    _get_default_config_bwd._qwen21_patched = True
+    _inductor_flex_attention._get_default_config_bwd = _get_default_config_bwd
+
+
 try:
     from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention as _flex_attention
 
     _compiled_flex_attention = torch.compile(_flex_attention)
+    _patch_flex_attention_backward_config()
     FLEX_ATTN_AVAILABLE = True
 except Exception:
     BlockMask = None

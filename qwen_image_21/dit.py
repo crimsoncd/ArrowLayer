@@ -309,10 +309,10 @@ class QwenImage21AttnProcessor:
             pad_q = int(math.ceil(seq_len_q / _FLEX_BLOCK_SIZE) * _FLEX_BLOCK_SIZE) - seq_len_q
             pad_kv = int(math.ceil(seq_len_kv / _FLEX_BLOCK_SIZE) * _FLEX_BLOCK_SIZE) - seq_len_kv
             if pad_q:
-                query = F.pad(query.transpose(1, 3), (0, pad_q)).transpose(1, 3)
+                query = F.pad(query, (0, 0, 0, 0, 0, pad_q))
             if pad_kv:
-                key = F.pad(key.transpose(1, 3), (0, pad_kv)).transpose(1, 3)
-                value = F.pad(value.transpose(1, 3), (0, pad_kv)).transpose(1, 3)
+                key = F.pad(key, (0, 0, 0, 0, 0, pad_kv))
+                value = F.pad(value, (0, 0, 0, 0, 0, pad_kv))
             hidden_states = _attention(
                 query,
                 key,
