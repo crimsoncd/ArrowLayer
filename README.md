@@ -24,6 +24,8 @@ qwen_image_raw/
 ├── train_direction_lora.py # Direction-conditioned LoRA + DirectionEncoder training
 ├── scripts/
 │   ├── mixed.sh          # Cache, train and evaluate mixed generation/editing datasets
+│   ├── Illustration_Layout_Planner.txt  # System prompt for one-shot JSON layer plans
+│   ├── generate_layout_plan.py  # Call OpenRouter LLM to produce a validated layout plan
 │   ├── prepare_direction_cache.py  # Cache VAE latents and text embeddings for training
 │   ├── evaluate_direction.py       # Generate test layers with direction overlays
 │   ├── compare_eval_summaries.py   # Compare evaluation metrics across runs
@@ -94,6 +96,17 @@ For tighter GPU memory budgets, pass `--cpu-offload` and/or `--no-flex-attention
 ```
 
 ## Direction-Conditioned Layer Generation
+
+### Generating JSON layout plans
+
+`scripts/generate_layout_plan.py` sends `scripts/Illustration_Layout_Planner.txt` as the system prompt and a creative brief as the user message to OpenRouter (default model `tencent/hy4.1-flash`, reasoning enabled). It validates the returned JSON against the planner's output contract, retries once with the validation error while preserving `reasoning_details`, and writes the plan to `outputs/layout_plans/<file_name stem>.json` by default. With no `--brief` or `--brief-file`, it picks a random theme from `DEFAULT_BRIEFS` and assigns a random three-digit `file_name`. The API key comes from `OPENROUTER_API_KEY` or `--api-key`; `file_name` is read from a `File name: ...` line in the brief, from `--file-name`, or defaults to `"001.png"` for an explicit brief. Pass `--reference-image` to include a reference image in the request.
+
+```bash
+export OPENROUTER_API_KEY=...
+python scripts/generate_layout_plan.py \
+  --brief "Create a conceptual editorial illustration about the collaboration between artificial intelligence and humans in sustainable agriculture. File name: 002.png" \
+  --output outputs/layout_plans/002.json
+```
 
 ### DS-Codex training baseline
 

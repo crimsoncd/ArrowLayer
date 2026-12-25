@@ -33,7 +33,7 @@ case "$mode" in
       --model-dir "$model" --output-dir "$run" --cache-dir "${dirs[@]}" \
       --generation-ratio "${GEN_RATIO:-0.5}" --num-epochs "${EPOCHS:-5}" \
       --lora-rank 32 --lora-alpha 32 --learning-rate 1e-4 --encoder-learning-rate 1e-3 \
-      --save-steps 500 --seed 45 "$@"
+      --save-steps 2000 --seed 45 "$@"
     ;;
   eval|counter)
     script=evaluate_direction.py
