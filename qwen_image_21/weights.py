@@ -40,6 +40,9 @@ def load_state_dict(
     """Load tensors from one or more `.safetensors` or PyTorch checkpoint files."""
     files = resolve_weight_files(path_or_pattern)
     state_dict: dict[str, torch.Tensor] = {}
+    # Accelerate may report cpu:0 under DDP. Both loaders require plain cpu.
+    if torch.device(device).type == "cpu":
+        device = "cpu"
     device_str = str(device)
 
     for file_path in files:

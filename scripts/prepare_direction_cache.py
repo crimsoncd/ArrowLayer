@@ -13,7 +13,7 @@ from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from qwen_image_21.mixed import limit_by_task, read_metadata
+from qwen_image_21.mixed import conditions_for_task, dropout_combinations, limit_by_task, read_metadata
 from qwen_image_21.direction import DIRECTION_CACHE_VERSION
 from qwen_image_21 import (
     MAX_DIRECTIONS,
@@ -30,6 +30,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--metadata-path", nargs="+", action="extend", required=True,
                         help="One or more JSON files. Relative image paths use each JSON's directory.")
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--edit-only", action="store_true", help="Skip rows without reference images.")
+    parser.add_argument("--cache-dropout", action="store_true",
+                        help="Encode all combinations of missing reference, prompt and direction.")
     parser.add_argument("--height", type=int, default=512)
     parser.add_argument("--width", type=int, default=512)
     parser.add_argument("--device", default="cuda")
@@ -42,6 +45,30 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def cache_prompts(pipe, prompt, direction, prepared_edits, task, cache_dropout):
+    # Qwen3-VL sees the references and direction suffix together with the user
+    # prompt. Masking tokens after encoding would leave them in other hidden states.
+    def encode(dropped):
+        text = augment_prompt_with_direction(
+            "" if "prompt" in dropped else prompt,
+            None if "direction" in dropped else direction,
+        )
+        refs = None if "reference" in dropped else prepared_edits
+        embeds, mask, image_mask = pipe.encode_prompt(text, refs)
+        return {
+            "prompt_embeds": embeds[0].detach().to(torch.bfloat16).cpu(),
+            "prompt_embeds_mask": None if mask is None else mask[0].detach().cpu(),
+            "edit_image_pad_mask": image_mask[0].detach().cpu(),
+        }
+
+    result = encode(())
+    if cache_dropout:
+        result["dropout_prompts"] = {
+            dropped: encode(dropped) for dropped in dropout_combinations(conditions_for_task(task))
+        }
+    return result
+
+
 @torch.no_grad()
 def main() -> None:
     args = parse_args()
@@ -51,7 +78,10 @@ def main() -> None:
     if args.save_every < 0 or (args.limit is not None and args.limit < 1):
         raise ValueError("--save-every must be nonnegative and --limit must be positive")
     metadata = read_metadata(args.metadata_path)
-    selected = limit_by_task(list(range(len(metadata))), metadata, args.limit_per_task)
+    selected = [i for i, row in enumerate(metadata) if not args.edit_only or row["task"] == "edit"]
+    if not selected:
+        raise ValueError("--edit-only requires at least one row with edit_image")
+    selected = limit_by_task(selected, metadata, args.limit_per_task)
     indices = selected[args.shard_index::args.num_shards][:args.limit]
     if not indices:
         raise ValueError("Empty shard. Reduce --num-shards.")
@@ -96,9 +126,8 @@ def main() -> None:
         prepared_edits, edit_latents = pipe.encode_edit_images(
             edit_images, height=args.height, width=args.width
         )
-        prompt = augment_prompt_with_direction(entry.get("prompt", "") or "", direction)
-        prompt_embeds, prompt_embeds_mask, edit_image_pad_mask = pipe.encode_prompt(
-            prompt, prepared_edits
+        prompts = cache_prompts(
+            pipe, entry.get("prompt") or "", direction, prepared_edits, entry["task"], args.cache_dropout
         )
         target_latents = pipe.encode_image(target_image)
         coords, dir_mask = direction_to_tensors(direction, max_directions=MAX_DIRECTIONS)
@@ -116,11 +145,7 @@ def main() -> None:
                 "edit_latents": [
                     latent[0].detach().to(torch.bfloat16).cpu() for latent in (edit_latents or [])
                 ],
-                "prompt_embeds": prompt_embeds[0].detach().to(torch.bfloat16).cpu(),
-                "prompt_embeds_mask": (
-                    None if prompt_embeds_mask is None else prompt_embeds_mask[0].detach().cpu()
-                ),
-                "edit_image_pad_mask": edit_image_pad_mask[0].detach().cpu(),
+                **prompts,
                 "direction_coords": coords[0].cpu(),
                 "direction_mask": dir_mask[0].cpu(),
                 "has_direction": bool(dir_mask.any().item()),

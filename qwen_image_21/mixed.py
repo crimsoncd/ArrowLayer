@@ -3,12 +3,67 @@
 import json
 import random
 import re
+from itertools import combinations
 from pathlib import Path
 
 import torch
 from torch.utils.data import Sampler
 
 from .direction import DIRECTION_CACHE_VERSION
+
+CONDITIONS = ("reference", "prompt", "direction")
+
+
+def conditions_for_task(task):
+    return CONDITIONS if task == "edit" else ("prompt", "direction")
+
+
+def dropout_combinations(conditions):
+    """Nonempty subsets in canonical order, used as keys in the prompt cache."""
+    for size in range(1, len(conditions) + 1):
+        yield from combinations(conditions, size)
+
+
+def validate_dropout_cache(items, sampler, probabilities):
+    """Check active tasks before loading the DiT, even for very rare combinations."""
+    for task, indices in sampler.groups.items():
+        if (task == "generation" and sampler.generation_count == 0) or (
+            task == "edit" and sampler.generation_count == len(sampler)
+        ):
+            continue
+        enabled = [name for name in conditions_for_task(task) if probabilities[name] > 0]
+        required = set(dropout_combinations(enabled))
+        if not required:
+            continue
+        for index in indices:
+            row = items[index]
+            if not required.issubset(row.get("dropout_prompts", {})):
+                raise ValueError(
+                    f"Missing dropout prompts for {task} row {row['index']}. "
+                    "Rebuild in a fresh directory with prepare_direction_cache.py --cache-dropout "
+                    "or set all drop probabilities to 0."
+                )
+
+
+def apply_condition_dropout(row, probabilities):
+    """Draw once per sample visit, before Accelerate transfers the batch to the device."""
+    dropped = tuple(
+        name for name in conditions_for_task(row["task"])
+        if probabilities[name] > 0 and random.random() < probabilities[name]
+    )
+    sample = row.copy()
+    variants = sample.pop("dropout_prompts", None)
+    if dropped:
+        sample.update(variants[dropped])
+    if "reference" in dropped:
+        sample["edit_latents"] = []
+    if "direction" in dropped:
+        # Keep the encoder in the DDP graph with zero semantic and spatial signal.
+        for key in ("direction_mask", "direction_coords", "direction_names"):
+            sample[key] = torch.zeros_like(row[key])
+        sample["has_direction"] = False
+    sample["dropped"] = dropped
+    return sample
 
 
 def read_metadata(paths: list[str]) -> list[dict]:

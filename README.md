@@ -24,6 +24,7 @@ qwen_image_raw/
 ├── train_direction_lora.py # Direction-conditioned LoRA + DirectionEncoder training
 ├── scripts/
 │   ├── mixed.sh          # Cache, train and evaluate mixed generation/editing datasets
+│   ├── edit_only.sh      # Cache and train edit samples with condition dropout
 │   ├── Illustration_Layout_Planner.txt  # System prompt for one-shot JSON layer plans
 │   ├── generate_layout_plan.py  # Call OpenRouter LLM to produce a validated layout plan
 │   ├── prepare_direction_cache.py  # Cache VAE latents and text embeddings for training
@@ -154,6 +155,41 @@ on the original full canvas, with y increasing downwards.
   alpha. Training uses `alpha / rank`, and inference `--lora-alpha` is an additional multiplier
   (default 1). For old files missing alpha, pass the original ratio at inference if it differs
   from 1. When resuming an old file, set the original training alpha and rank.
+
+### Edit-only training with condition dropout
+
+Run from the repository root in the training environment. Use a fresh cache directory.
+The wrapper filters out rows without references before sharding and fixes the generation
+ratio at zero during training, even when given a mixed cache. Rows with `direction: []`
+and an `edit_image` are still edits.
+
+```bash
+export MODEL_DIR=/remote-home/Zhangkaile/models/Qwen-Image-2.1
+export CACHE=outputs/cache_edit_only
+export RUN=outputs/direction_edit_only
+bash scripts/edit_only.sh cache /path/to/train.json
+
+# Each probability defaults to 0.1. Set any of them to 0 to disable that drop.
+NPROC=4 DROP_REFERENCE_PROB=0.1 DROP_PROMPT_PROB=0.1 DROP_DIRECTION_PROB=0.1 \
+  bash scripts/edit_only.sh train
+```
+
+Each sample visit draws three independent decisions, so several conditions can be
+dropped together. Reference dropout removes all reference latents and uses a prompt
+encoded without images. Prompt dropout clears the original instruction, preserving the
+direction suffix if enabled. Direction dropout removes the suffix and masks the arrow
+names, coordinates, tokens and spatial signal. The target and original task stay fixed.
+See `training_args.json` for probabilities and `stats-epoch-N.json` for global drop counts.
+
+Qwen3-VL encodes images and text together. The cache step uses `--cache-dropout` to
+prepare all eight prompt variants per edit, increasing preprocessing time and disk use.
+Training loads only the selected variant onto the device. Probabilities can change between
+runs without rebuilding this cache. To reuse a standard DS-Codex cache, set all three
+probabilities to zero and pass the cache directory after `train`.
+
+Direct training and `mixed.sh` default to zero dropout. To opt in, add `--cache-dropout`
+when caching and pass `--drop-reference-prob`, `--drop-prompt-prob` or `--drop-direction-prob`
+with values in [0, 1] when training. Generation samples skip the reference draw.
 
 ### Mixed generation and editing
 

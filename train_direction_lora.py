@@ -4,13 +4,16 @@
 import argparse
 import json
 import os
+from functools import partial
 
 import accelerate
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from qwen_image_21.mixed import TaskSampler, load_cached_items
+from qwen_image_21.mixed import (
+    CONDITIONS, TaskSampler, apply_condition_dropout, load_cached_items, validate_dropout_cache,
+)
 from qwen_image_21 import (
     MAX_DIRECTIONS,
     DirectionEncoder,
@@ -32,6 +35,13 @@ DTYPE_MAP = {
 }
 
 
+def probability(value):
+    value = float(value)
+    if not 0 <= value <= 1:
+        raise argparse.ArgumentTypeError("expected a probability in [0, 1]")
+    return value
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train directional LoRA for Qwen-Image-2.1.")
     parser.add_argument("--model-dir", default="/remote-home/Zhangkaile/models/Qwen-Image-2.1")
@@ -39,6 +49,9 @@ def parse_args() -> argparse.Namespace:
                         help="One or more directories with DS-Codex cache shards.")
     parser.add_argument("--generation-ratio", type=float,
                         help="Generation fraction per global epoch [0,1]. Default: sample by dataset size.")
+    for name in CONDITIONS:
+        parser.add_argument(f"--drop-{name}-prob", type=probability, default=0.0,
+                            help=f"Independent per-sample {name} dropout probability (requires --cache-dropout).")
     parser.add_argument("--samples-per-epoch", type=int,
                         help="Total draws across ranks, rounded up to a multiple of the world size.")
     parser.add_argument("--output-dir", required=True)
@@ -83,9 +96,9 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def single_sample(batch):
+def single_sample(batch, probabilities):
     # Generation and editing have different sequence lengths and reference counts.
-    return batch[0]
+    return apply_condition_dropout(batch[0], probabilities)
 
 
 def save_checkpoint(
@@ -143,15 +156,18 @@ def main() -> None:
         repeat=args.dataset_repeat, world_size=accelerator.num_processes,
         seed=args.seed if args.seed is not None else 45,
     )
+    drop_probs = {name: getattr(args, f"drop_{name}_prob") for name in CONDITIONS}
+    validate_dropout_cache(items, sampler, drop_probs)
     if accelerator.is_main_process:
         print(
             f"Loaded {len(items)} samples: generation={len(sampler.groups['generation'])} "
             f"edit={len(sampler.groups['edit'])} with_direction={sum(item['has_direction'] for item in items)}. "
             f"Global samples per epoch={len(sampler)} generation_ratio={args.generation_ratio} "
-            f"world_size={accelerator.num_processes}", flush=True,
+            f"world_size={accelerator.num_processes} dropout={drop_probs}", flush=True,
         )
     dataloader = DataLoader(
-        items, batch_size=1, sampler=sampler, collate_fn=single_sample, num_workers=args.num_workers,
+        items, batch_size=1, sampler=sampler, collate_fn=partial(single_sample, probabilities=drop_probs),
+        num_workers=args.num_workers,
     )
 
     pipe = QwenImage21Pipeline.from_pretrained(
@@ -236,7 +252,7 @@ def main() -> None:
     stop_training = False
     for epoch in range(args.num_epochs):
         sampler.set_epoch(epoch)
-        stats = {"generation": [0, 0.0], "edit": [0, 0.0]}
+        stats = {task: [0, 0.0] + [0] * len(CONDITIONS) for task in sampler.groups}
         progress = tqdm(
             dataloader,
             disable=not accelerator.is_main_process,
@@ -277,7 +293,10 @@ def main() -> None:
                 loss = pipe.compute_training_loss_from_conditioning(
                     input_latents=target_latents,
                     prompt_embeds=prompt_embeds,
-                    prompt_embeds_mask=None,
+                    prompt_embeds_mask=(
+                        sample["prompt_embeds_mask"].unsqueeze(0).to(accelerator.device)
+                        if sample.get("prompt_embeds_mask") is not None else None
+                    ),
                     edit_image_pad_mask=edit_image_pad_mask,
                     edit_latents=edit_latents,
                     direction_tokens=tokens,
@@ -298,6 +317,8 @@ def main() -> None:
             task = sample["task"]
             stats[task][0] += 1
             stats[task][1] += loss_value
+            for i, name in enumerate(CONDITIONS, start=2):
+                stats[task][i] += name in sample["dropped"]
             if not accelerator.sync_gradients:
                 continue
             global_step += 1
@@ -310,7 +331,7 @@ def main() -> None:
                     )
                     print(
                         f"epoch={epoch} step={global_step} loss={loss_value:.4f} "
-                        f"task={task} has_dir={has_direction}",
+                        f"task={task} has_dir={has_direction} dropped={sample['dropped']}",
                         flush=True,
                     )
 
@@ -327,8 +348,11 @@ def main() -> None:
         )
         if accelerator.is_main_process:
             report = {"epoch": epoch, "step": global_step}
-            for task, (count, total) in zip(stats, totals.tolist()):
-                report[task] = {"samples": int(count), "mean_loss": total / count if count else None}
+            for task, (count, total, *dropped) in zip(stats, totals.tolist()):
+                report[task] = {
+                    "samples": int(count), "mean_loss": total / count if count else None,
+                    "dropped": dict(zip(CONDITIONS, map(int, dropped))),
+                }
             print(f"Global epoch stats: {report}", flush=True)
             with open(os.path.join(args.output_dir, f"stats-epoch-{epoch}.json"), "w", encoding="utf-8") as handle:
                 json.dump(report, handle, indent=2)
